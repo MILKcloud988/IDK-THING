@@ -1,0 +1,7 @@
+frist pasted this in powershell or cmd 
+python -m pip install google-genai pyautogui Pillow keyring pynput
+make a api key
+https://aistudio.google.com/docs/api-key
+in the IDK THING double click the .py file go to settings past in the api key 
+then go to capture_bypass_gui.exe open click Acellus and then click auto inject
+then done now if you have any issues Dm me 
