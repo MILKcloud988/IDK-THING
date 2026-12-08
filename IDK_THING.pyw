@@ -4780,13 +4780,68 @@ def auto_scan_tick():
 # ==========================================
 
 def emergency_stop():
+    """Latch a global stop and cancel every active automation path."""
     global automation_stopped
+    global video_scan_lock, video_resume_monitor_active
+    global video_resume_monitor_inflight, video_resume_should_enable_auto_scan
+    global video_motion_seen_while_locked, video_last_motion_at
+    global video_lock_reason, video_monitor_window_minimized
+    global essay_click_listener
+
+    # Set both stop signals. Workers that check either signal will stop at
+    # their next cancellation checkpoint; actions already sent cannot be undone.
     automation_stopped = True
+    escape_event.set()
+    acellus_login_cancel_event.set()
+
+    # Disable every automation switch, including the independent Acellus
+    # login watcher (which is not controlled by Auto Scan).
+    for variable_name in (
+        "auto_scan_var",
+        "auto_click_var",
+        "auto_submit_var",
+        "acellus_auto_login_var",
+    ):
+        variable = globals().get(variable_name)
+        if variable is not None:
+            try:
+                variable.set(False)
+            except Exception:
+                pass
+
+    # Prevent the video monitor from re-enabling Auto Scan after the stop.
+    video_scan_lock = False
+    video_resume_monitor_active = False
+    video_resume_monitor_inflight = False
+    video_resume_should_enable_auto_scan = False
+    video_motion_seen_while_locked = False
+    video_last_motion_at = None
+    video_lock_reason = None
+
+    # Stop the mouse listener used by manual essay typing. The shared Escape
+    # event interrupts the typing loop and prevents its optional submit step.
+    listener = essay_click_listener
+    essay_click_listener = None
+    if listener is not None:
+        try:
+            listener.stop()
+        except Exception:
+            pass
+
+    # If the video monitor had hidden the app, make the control window visible.
+    if video_monitor_window_minimized and not closing:
+        video_monitor_window_minimized = False
+        try:
+            root.deiconify()
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+
     try:
-        auto_scan_var.set(False)
-        auto_click_var.set(False)
-        auto_submit_var.set(False)
-        status_var.set("Automation stopped by Escape. Turn an automation setting back on to resume.")
+        status_var.set(
+            "EMERGENCY STOP active — Auto Scan, Auto Login, and pending automation cancelled. "
+            "Press the Auto Scan toggle to resume."
+        )
     except Exception:
         pass
 
