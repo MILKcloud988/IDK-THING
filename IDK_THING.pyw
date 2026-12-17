@@ -144,7 +144,7 @@ ACELLUS_ID_ACCOUNT = "AcellusStudentID"
 ACELLUS_PASSWORD_ACCOUNT = "AcellusStudentPassword"
 
 # Discord Rich Presence application created in the Discord Developer Portal.
-DISCORD_CLIENT_ID = "1578020841457721444"
+DISCORD_CLIENT_ID = "1578346184215634020"
 DISCORD_LARGE_IMAGE = "idk_logo"  # Upload an asset with this exact key in the portal.
 
 AUTO_CONFIDENCE = 0.90
@@ -199,6 +199,7 @@ def _idk_log_exception(context, error):
         pass
 
 AUTO_SUBMIT_CONFIDENCE = 0.98
+DONE_BUTTON_CONFIDENCE = 0.90
 MIN_INPUT_READ_CONFIDENCE = 0.95
 ESSAY_AUTO_SUBMIT_DELAY_SECONDS = 0.8
 
@@ -395,11 +396,13 @@ rpc_thread = None
 last_answer = ""
 last_essay = ""
 pending_action = None
+last_auto_continue_signature = None
 last_auto_signature = None
 last_submit_signature = None
 last_apply_signature = None
 last_apply_submit_status = "not_run"
 last_apply_input_status = "not_checked"
+last_auto_essay_signature = None
 
 # Manual essay typing state. The user selects the Acellus editor with a click;
 # text is then sent as keyboard events, never via the clipboard.
@@ -3218,6 +3221,7 @@ def _finish_screen_capture(image_bytes, error, video_detected=False):
 # ==========================================
 
 def ask_gemini(image_bytes):
+    global last_auto_continue_signature
 
     prompt = """
 You are an educational assistant analyzing an Acellus assignment screenshot.
@@ -3229,6 +3233,7 @@ task_type, subject, question, answer, explanation, essay,
 word_count_target, requirements, action_type, target_x, target_y,
 text_to_type, current_input_text, current_input_confidence, fields, confidence,
 submit_button_x, submit_button_y, submit_button_label,
+continue_button_x, continue_button_y, continue_button_label, continue_button_confidence,
 bottom_answer_bar_visible, text_box_visible,
 great_job_popup, great_job_confidence, okay_button_x, okay_button_y, okay_button_label,
 login_page, login_confidence, acellus_id_x, acellus_id_y,
@@ -3345,7 +3350,12 @@ MATH AND COORDINATE-INTERCEPT QUESTIONS:
 CURRENT ANSWER FIELD INSPECTION (IMPORTANT):
 - For action_type "text_entry", inspect the actual editable input field whose center is
   returned in target_x and target_y.
-- Return "current_input_text" as the exact text currently visible inside that field.
+- For action_type "essay_entry", inspect the actual essay writing editor whose center is
+  returned in target_x and target_y. Read all text already present in the editor, as much
+  as is visible, and return it in current_input_text. Return "" only when the editor is
+  clearly empty. Return null if any existing content may be present but cannot be read
+  completely and confidently.
+- Return "current_input_text" as the exact text currently visible inside that field/editor.
   Return an empty string "" only when the field is visibly empty. Return null if the
   field contents are obscured, truncated, too small, or cannot be read confidently.
 - Return "current_input_confidence" from 0 to 1, measuring how confidently the complete
@@ -3371,6 +3381,26 @@ FIELDS FORMAT:
 Coordinates must point to the CENTER of the actual editable blank, not a label,
 not a colored highlight outside the blank, and not Submit/Save/Done/navigation.
 Use an empty array if the question does not have multiple blanks.
+
+CONTINUE / DONE BUTTON DETECTION:
+- Also inspect for the Acellus essay editor's completion button. In the essay editor layout,
+  it is at the BOTTOM-RIGHT corner of the large writing panel, in its bottom footer. It is
+  a bright purple rounded button with a white checkmark icon and the visible word "Done".
+  It sits immediately to the RIGHT of a separate purple "Save" button. The Save button is
+  NOT the Done button and must never be clicked.
+- Detect that exact purple checkmark + "Done" button even when the essay text is long and
+  the editor footer is near the bottom edge of the screen. The button's center is inside
+  the writing panel, not the separate Score Boost panel on the right.
+- Also allow an actual assignment action button whose exact visible label is "Continue",
+  "Done", or "Done!". It must be a real page action button, not a video player control,
+  browser control, Save button, or unrelated link.
+- If one is clearly visible, return the CENTER of that button as continue_button_x and
+  continue_button_y, normalized from 0..1000 relative to the FULL screenshot, and return
+  continue_button_label as the exact visible label. Return continue_button_confidence
+  from 0 to 1 for certainty that the coordinates point to the correct button. Use 0.98+
+  only when the label and button are unmistakable.
+- If no clear matching button is visible, return null for both coordinates, an empty label,
+  and continue_button_confidence=0. Never guess its location.
 
 SUBMIT BUTTON DETECTION:
 - Also inspect whether a clearly labeled Submit, Check, or Accept button is visible.
@@ -3607,6 +3637,66 @@ def _is_clear_submit_label(label):
     return bool(words and words[0] in {"submit", "check", "accept"} and len(words) <= 5)
 
 
+def _is_clear_continue_label(label):
+    """Accept exact Continue, Done, or Done! button labels from screen analysis."""
+    normalized = " ".join(str(label or "").strip().casefold().split())
+    normalized = normalized.strip(" .,:;!?-_")
+    return normalized in {"continue", "done", "done!"}
+
+
+def _click_detected_result_continue(target):
+    """Click a clearly detected Acellus result-screen Continue button once."""
+    global last_auto_continue_signature
+
+    if closing or escape_event.is_set() or automation_stopped or not auto_click_var.get():
+        _idk_debug_log("Result Continue click skipped: automation is stopped or Auto Click is disabled.")
+        return
+    if not isinstance(target, dict) or str(target.get("label", "")).strip().casefold() != "continue":
+        return
+
+    try:
+        x = int(target["x"])
+        y = int(target["y"])
+        confidence = float(target.get("confidence", 0))
+        width, height = pyautogui.size()
+        if confidence < DONE_BUTTON_CONFIDENCE or not (0 <= x < width and 0 <= y < height):
+            _idk_debug_log(
+                f"Result Continue click skipped: confidence={confidence:.3f}, point=({x}, {y}), "
+                f"screen={width}x{height}."
+            )
+            return
+
+        signature = ("continue", x, y)
+        if signature == last_auto_continue_signature:
+            _idk_debug_log("Result Continue click skipped: this same visible button was already clicked.")
+            return
+
+        if escape_event.is_set() or automation_stopped or closing:
+            return
+        root.attributes("-topmost", False)
+        root.withdraw()
+        time.sleep(0.25)
+        if escape_event.is_set() or automation_stopped or closing:
+            return
+        _idk_debug_log(
+            f"Result-screen action: clicking detected Continue button at ({x}, {y}); "
+            f"button_confidence={confidence:.3f}."
+        )
+        pyautogui.click(x, y)
+        last_auto_continue_signature = signature
+        status_var.set("Clicked the detected Acellus Continue button.")
+    except Exception as error:
+        _idk_debug_log(f"Result Continue click failed: {error}")
+        status_var.set("Could not click the detected Continue button: " + str(error))
+    finally:
+        if not closing:
+            try:
+                root.deiconify()
+                root.attributes("-topmost", True)
+            except Exception:
+                pass
+
+
 def _is_media_control_label(value):
     """Reject player-control labels accidentally returned as a question/answer."""
     normalized = " ".join(str(value or "").casefold().split()).strip(" .,:;!?-_")
@@ -3734,7 +3824,7 @@ def display_result(data):
     global last_essay
     global pending_action
     global busy
-    global last_auto_signature, last_apply_signature
+    global last_auto_signature, last_apply_signature, last_auto_essay_signature
     global no_question_detection_streak, video_motion_detection_streak
 
     # Login pages must be handled before the no-question/video fallback.
@@ -3886,6 +3976,29 @@ def display_result(data):
             "label": submit_label,
         }
 
+    continue_x_raw = data.get("continue_button_x")
+    continue_y_raw = data.get("continue_button_y")
+    continue_label = str(data.get("continue_button_label", "")).strip()
+    try:
+        continue_button_confidence = float(data.get("continue_button_confidence", 0))
+    except (TypeError, ValueError):
+        continue_button_confidence = 0.0
+    continue_target = None
+    if (
+        isinstance(continue_x_raw, (int, float))
+        and isinstance(continue_y_raw, (int, float))
+        and 0 <= continue_x_raw <= 1000
+        and 0 <= continue_y_raw <= 1000
+        and _is_clear_continue_label(continue_label)
+        and continue_button_confidence >= DONE_BUTTON_CONFIDENCE
+    ):
+        continue_target = {
+            "x": round(float(continue_x_raw) * screen_width / 1000),
+            "y": round(float(continue_y_raw) * screen_height / 1000),
+            "label": continue_label,
+            "confidence": continue_button_confidence,
+        }
+
     x_raw = data.get("target_x")
     y_raw = data.get("target_y")
 
@@ -3958,7 +4071,8 @@ def display_result(data):
             "answer": last_answer,
             "confidence": confidence,
             "question": str(data.get("question", "")).strip(),
-            "submit_target": submit_target
+            "submit_target": submit_target,
+            "continue_target": continue_target
         }
 
     # QUESTION DETAILS
@@ -4062,18 +4176,32 @@ def display_result(data):
 
         action_preview.insert(
             tk.END,
-            "Essay mode: Review the draft, then choose AUTO TYPE ESSAY to click the detected editor and type it. Auto-submit requires a clearly detected Submit/Check/Accept button."
+            "Essay mode: Auto Scan checks whether the detected writing editor is empty before typing. It will not overwrite existing text. After typing, it can click a clearly labeled Continue, Done, or Done! button."
         )
 
         action_preview.config(
             state="disabled"
         )
 
-        status_var.set(
-            "Essay draft generated — review it before typing."
+        auto_essay_ready = (
+            isinstance(pending_action, dict)
+            and pending_action.get("type") == "essay_entry"
+            and text_box_visible
+            and auto_click_var.get()
+            and not escape_event.is_set()
+            and not automation_stopped
+            and confidence >= AUTO_CONFIDENCE
         )
 
-        notebook.select(essay_tab)
+        if auto_essay_ready:
+            status_var.set(
+                "Essay and writing box detected — checking whether the editor is empty..."
+            )
+        else:
+            status_var.set(
+                "Essay draft generated — review it in the Essays tab. Automatic typing needs a clearly detected writing box and 90%+ confidence."
+            )
+            notebook.select(essay_tab)
 
     else:
 
@@ -4136,13 +4264,55 @@ def display_result(data):
 
     busy = False
 
+    # The result/score screen appears AFTER the essay editor's Done button is used.
+    # It is a separate scan from the essay-entry scan, so handle its Continue button
+    # independently instead of expecting the earlier essay screenshot to contain it.
+    if (
+        isinstance(continue_target, dict)
+        and str(continue_target.get("label", "")).strip().casefold() == "continue"
+        and action_type != "essay_entry"
+        and auto_click_var.get()
+        and not escape_event.is_set()
+        and not automation_stopped
+        and not closing
+    ):
+        root.after(500, lambda target=dict(continue_target): _click_detected_result_continue(target))
+    elif not isinstance(continue_target, dict):
+        last_auto_continue_signature = None
+
     scan_button.config(
         state="normal"
     )
 
-    # Automatic action for short questions only.
-    # Essays always require manual review.
+    # Automatically type an essay only when Auto Clicking/Typing is enabled,
+    # Gemini explicitly identified the visible writing editor, and confidence
+    # meets the same threshold used for other automatic actions. A signature
+    # prevents the three-second scan loop from typing the same essay twice.
+    if (
+        task_type == "essay"
+        and last_essay
+        and isinstance(pending_action, dict)
+        and pending_action.get("type") == "essay_entry"
+        and text_box_visible
+        and auto_click_var.get()
+        and not escape_event.is_set()
+        and not automation_stopped
+        and confidence >= AUTO_CONFIDENCE
+    ):
+        essay_signature = (
+            str(pending_action.get("question", "")),
+            str(last_essay),
+            int(pending_action.get("x", -1)),
+            int(pending_action.get("y", -1)),
+        )
+        if essay_signature != last_auto_essay_signature:
+            last_auto_essay_signature = essay_signature
+            status_var.set("Essay editor detected — checking its current contents before typing...")
+            root.after(650, lambda: type_essay_manually(auto=True))
+        else:
+            status_var.set("This essay was already auto-typed. Skipping duplicate typing.")
 
+    # Automatic action for short questions.
     if (
         task_type != "essay"
         and pending_action
@@ -4444,12 +4614,19 @@ def approve_and_apply():
 # MANUAL ESSAY TYPING (NO CLIPBOARD)
 # ==========================================
 
-def type_essay_manually():
-    """Automatically click Gemini's detected essay editor and type without clipboard use."""
+def type_essay_manually(auto=False):
+    """Click Gemini's detected essay editor and type without clipboard use.
+
+    auto=True is used only after Auto Scan has confidently detected the editor.
+    """
     global essay_typing_active, essay_typing_text, essay_typing_target
 
     if essay_typing_active:
-        messagebox.showinfo("Essay Typing", "Essay typing is already in progress.")
+        if not auto:
+            messagebox.showinfo("Essay Typing", "Essay typing is already in progress.")
+        return
+
+    if auto and (not auto_click_var.get() or escape_event.is_set() or automation_stopped or closing):
         return
 
     text = essay_box.get("1.0", "end-1c").strip()
@@ -4484,24 +4661,68 @@ def type_essay_manually():
         )
         return
 
+    # Do not overwrite an essay or type into an editor whose existing contents
+    # could not be read reliably. The scan must explicitly confirm the editor is empty.
+    existing_essay_text = action.get("current_input_text")
+    try:
+        existing_essay_confidence = float(action.get("current_input_confidence", 0))
+    except (TypeError, ValueError):
+        existing_essay_confidence = 0.0
+
+    if not isinstance(existing_essay_text, str) or existing_essay_confidence < 0.98:
+        message = (
+            "I couldn't confidently check whether the essay editor already contains text.\n\n"
+            "Nothing was typed so existing work is not overwritten. Scan again with the full "
+            "writing editor visible."
+        )
+        _idk_debug_log(
+            "Essay editor inspection: contents unreadable or confidence below 0.98; "
+            f"confidence={existing_essay_confidence:.3f}; typing and Done click skipped."
+        )
+        if auto:
+            status_var.set("Essay editor contents could not be verified — skipped typing and Done click to protect existing work.")
+        else:
+            messagebox.showwarning("Essay Editor Not Verified", message)
+        return
+
+    if existing_essay_text.strip():
+        _idk_debug_log(
+            "Essay editor inspection: existing text detected with "
+            f"confidence={existing_essay_confidence:.3f}; typing skipped."
+        )
+        if auto:
+            status_var.set("Essay box already has text — leaving it unchanged and checking for Done...")
+            # Do not click into or modify the existing essay. Reuse the detected
+            # completion-button target from this same scan and run only that step.
+            _finish_manual_essay_typing(True, already_filled=True)
+        else:
+            messagebox.showinfo(
+                "Essay Box Already Has Text",
+                "The Acellus essay box already contains text.\n\n"
+                "I left it unchanged and will only click a clearly detected Done button."
+            )
+            _finish_manual_essay_typing(True, already_filled=True)
+        return
+
     if not (0 <= target_x < screen_width and 0 <= target_y < screen_height):
         messagebox.showerror("Essay Typing", "The detected writing-area coordinates are outside the screen.")
         return
 
-    approved = messagebox.askokcancel(
-        "Automatically Type Essay",
-        "IDK THING will minimize, click Gemini's detected writing-editor location, "
-        "and type the essay character by character.\n\n"
-        f"Detected target: ({target_x}, {target_y})\n"
-        f"Detection confidence: {confidence:.0%}\n\n"
-        "No clipboard paste will be used. Review the essay and make sure the correct "
-        "Acellus assignment is open before continuing.\n\n"
-        "If AUTO SUBMIT / CHECK / ACCEPT is enabled, it will only click a clearly "
-        "identified Submit/Check/Accept button at 98% confidence after typing.\n\n"
-        "Press ESC at any time to stop typing."
-    )
-    if not approved:
-        return
+    if not auto:
+        approved = messagebox.askokcancel(
+            "Automatically Type Essay",
+            "IDK THING will minimize, click Gemini's detected writing-editor location, "
+            "and type the essay character by character.\n\n"
+            f"Detected target: ({target_x}, {target_y})\n"
+            f"Detection confidence: {confidence:.0%}\n\n"
+            "No clipboard paste will be used. Review the essay and make sure the correct "
+            "Acellus assignment is open before continuing.\n\n"
+            "If AUTO SUBMIT / CHECK / ACCEPT is enabled, it will only click a clearly "
+            "identified Submit/Check/Accept button at 98% confidence after typing.\n\n"
+            "Press ESC at any time to stop typing."
+        )
+        if not approved:
+            return
 
     try:
         essay_typing_text = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -4614,8 +4835,8 @@ def _type_essay_into_focused_editor():
     _finish_manual_essay_typing(typed_ok, error_message)
 
 
-def _finish_manual_essay_typing(typed_ok, error_message=None):
-    """Finish keyboard entry and submit only when the existing safety toggle permits it."""
+def _finish_manual_essay_typing(typed_ok, error_message=None, already_filled=False):
+    """Finish essay entry, or click Done for a verified essay already in the editor."""
     global essay_typing_active, essay_typing_text, essay_click_listener, essay_typing_target
 
     listener = essay_click_listener
@@ -4640,6 +4861,7 @@ def _finish_manual_essay_typing(typed_ok, error_message=None):
         and not automation_stopped
         and not closing
         and auto_submit_var.get()
+        and not already_filled
     ):
         action = pending_action if isinstance(pending_action, dict) else None
         target = action.get("submit_target") if action else None
@@ -4679,6 +4901,53 @@ def _finish_manual_essay_typing(typed_ok, error_message=None):
                 "button was not detected at 98% confidence."
             )
 
+    # If the page exposes a separate Continue or Done button, click its detected center
+    # after the essay has been typed. Only use an exact approved label and the
+    # same high-confidence screen analysis; never infer a location.
+    if (
+        typed_ok
+        and not essay_was_submitted
+        and not escape_event.is_set()
+        and not automation_stopped
+        and not closing
+    ):
+        action = pending_action if isinstance(pending_action, dict) else None
+        target = action.get("continue_target") if action else None
+        try:
+            confidence = float(action.get("confidence", 0)) if action else 0.0
+        except (TypeError, ValueError):
+            confidence = 0.0
+
+        valid_continue_target = (
+            isinstance(action, dict)
+            and action.get("type") == "essay_entry"
+            and isinstance(target, dict)
+            and _is_clear_continue_label(target.get("label"))
+            and isinstance(target.get("x"), (int, float))
+            and isinstance(target.get("y"), (int, float))
+            and float(target.get("confidence", 0)) >= DONE_BUTTON_CONFIDENCE
+        )
+        if valid_continue_target:
+            try:
+                screen_width, screen_height = pyautogui.size()
+                continue_x = int(target["x"])
+                continue_y = int(target["y"])
+                if not (0 <= continue_x < screen_width and 0 <= continue_y < screen_height):
+                    raise ValueError("The detected Continue button coordinates are outside the screen.")
+                time.sleep(0.5)
+                if not escape_event.is_set() and not automation_stopped and not closing:
+                    _idk_debug_log(
+                        f"Essay completion action: clicking detected {target.get('label')!r} "
+                        f"button at ({continue_x}, {continue_y}); "
+                        f"button_confidence={float(target.get('confidence', 0)):.3f}; "
+                        f"essay_already_filled={already_filled}."
+                    )
+                    pyautogui.click(continue_x, continue_y)
+                    time.sleep(0.25)
+                    submit_note += " The detected Continue/Done button was clicked."
+            except Exception as continue_error:
+                submit_note += " Continue/Done was skipped: " + str(continue_error)
+
     if not closing:
         try:
             root.deiconify()
@@ -4691,7 +4960,14 @@ def _finish_manual_essay_typing(typed_ok, error_message=None):
             messagebox.showerror("Essay Typing", error_message)
         elif typed_ok and not escape_event.is_set():
             if essay_was_submitted:
-                status_var.set("Essay typed and the detected Submit/Check/Accept button was clicked.")
+                status_var.set("Essay typed and the detected Submit/Check/Accept button was clicked." + submit_note)
+            elif "Continue/Done button was clicked" in submit_note:
+                if already_filled:
+                    status_var.set("Existing essay left unchanged; detected Continue/Done button clicked." + submit_note)
+                else:
+                    status_var.set("Essay typed and the detected Continue/Done button was clicked." + submit_note)
+            elif already_filled:
+                status_var.set("Existing essay left unchanged. No clear Done button was detected; nothing was clicked." + submit_note)
             else:
                 status_var.set("Essay typed into Acellus. Review it and save/submit it yourself." + submit_note)
         else:
@@ -5729,6 +6005,276 @@ tk.Label(
 
 
 # ==========================================
+# ACELLUS CLASS LIBRARY (per Windows user)
+# ==========================================
+
+ACELLUS_CLASSES_FILE = os.path.join(DEBUG_DATA_DIR, "acellus_classes.json")
+_acellus_classes = {}
+_classes_scan_running = False
+_classes_scan_lock = threading.Lock()
+
+
+def _load_saved_acellus_classes():
+    """Load this Windows user's own class list; never share account data."""
+    global _acellus_classes
+    try:
+        with open(ACELLUS_CLASSES_FILE, "r", encoding="utf-8") as class_file:
+            saved = json.load(class_file)
+        if isinstance(saved, dict) and isinstance(saved.get("classes"), list):
+            cleaned = {}
+            for item in saved["classes"]:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name", "")).strip()
+                if not name:
+                    continue
+                key = name.casefold()
+                cleaned[key] = {
+                    "name": name,
+                    "course": str(item.get("course", "")).strip(),
+                    "status": str(item.get("status", "Unknown")).strip() or "Unknown",
+                    "progress": str(item.get("progress", "")).strip(),
+                }
+            _acellus_classes = cleaned
+    except FileNotFoundError:
+        _acellus_classes = {}
+    except Exception as error:
+        _idk_log_exception("Could not load saved Acellus classes", error)
+        _acellus_classes = {}
+
+
+def _save_acellus_classes():
+    try:
+        os.makedirs(DEBUG_DATA_DIR, exist_ok=True)
+        payload = {
+            "version": 1,
+            "classes": sorted(_acellus_classes.values(), key=lambda item: item["name"].casefold()),
+        }
+        temporary = ACELLUS_CLASSES_FILE + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as class_file:
+            json.dump(payload, class_file, ensure_ascii=False, indent=2)
+        os.replace(temporary, ACELLUS_CLASSES_FILE)
+        return True
+    except Exception as error:
+        _idk_log_exception("Could not save Acellus classes", error)
+        return False
+
+
+def _refresh_class_dropdown():
+    if "classes_combo" not in globals() or not classes_combo.winfo_exists():
+        return
+    items = sorted(_acellus_classes.values(), key=lambda item: item["name"].casefold())
+    labels = [f'{item["name"]}  ·  {item["status"]}' for item in items]
+    classes_combo["values"] = labels
+    if labels:
+        current = selected_class_var.get()
+        if current not in labels:
+            selected_class_var.set(labels[0])
+    else:
+        selected_class_var.set("")
+    classes_count_var.set(f"{len(items)} saved class" + ("es" if len(items) != 1 else ""))
+
+
+def _parse_class_scan_response(image_bytes):
+    prompt = r"""Inspect this Acellus Courses dashboard screenshot. Identify every course card that is visible in the horizontal row near the top of the page.
+Return JSON only with this exact structure:
+{
+  "courses": [
+    {"name":"visible main class name", "course":"visible subtitle/course title", "status":"Completed|In Progress|Unknown", "progress":"short description of visible checkmarks/progress"}
+  ],
+  "more_to_right": true,
+  "confidence": 0.0
+}
+Rules:
+- Read the large subject/class heading on each card as name, and the smaller subtitle as course when legible.
+- Include partly visible cards only if the main class name is readable enough to identify it.
+- Mark Completed ONLY when the card visibly shows all of its progress steps completed or an explicit completed label. If any required progress step is still pending, mark In Progress. If unclear, use Unknown.
+- Do not infer completion from overall score, reward, streak, or number of completed lessons alone.
+- more_to_right is true only if the horizontal course carousel clearly continues beyond the right edge (for example, a partial next card is visible). Otherwise false.
+- Do not include dashboard widgets, charts, tabs, or unrelated text as classes.
+- Confidence is 0..1 for the overall extraction quality."""
+    response = client.models.generate_content(
+        model=MODEL,
+        contents=[types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"), prompt],
+        config=types.GenerateContentConfig(response_mime_type="application/json"),
+    )
+    raw = (response.text or "{}").strip().replace("```json", "").replace("```", "").strip()
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("Gemini returned an invalid class-list response")
+    return data
+
+
+def _class_scan_worker():
+    """Scan the horizontal course carousel, moving right between screenshots."""
+    found = {}
+    seen_views = set()
+    scan_error = None
+    pages_scanned = 0
+    try:
+        if client is None:
+            raise RuntimeError("Connect Gemini first, then refresh classes.")
+        screen_width, screen_height = pyautogui.size()
+        # Limit the number of horizontal views so a misbehaving carousel cannot
+        # cause an endless scan. The scan never opens a course card.
+        for page_index in range(12):
+            if closing:
+                break
+            screenshot = pyautogui.screenshot()
+            buffer = io.BytesIO()
+            screenshot.save(buffer, format="JPEG", quality=84, optimize=True)
+            data = _parse_class_scan_response(buffer.getvalue())
+            pages_scanned += 1
+            confidence = float(data.get("confidence", 0) or 0)
+            page_names = []
+            if confidence >= 0.55:
+                for course in data.get("courses", []):
+                    if not isinstance(course, dict):
+                        continue
+                    name = str(course.get("name", "")).strip()
+                    if not name or len(name) > 90:
+                        continue
+                    status = str(course.get("status", "Unknown")).strip()
+                    if status not in ("Completed", "In Progress", "Unknown"):
+                        status = "Unknown"
+                    record = {
+                        "name": name,
+                        "course": str(course.get("course", "")).strip(),
+                        "status": status,
+                        "progress": str(course.get("progress", "")).strip()[:180],
+                    }
+                    found[name.casefold()] = record
+                    page_names.append(name.casefold())
+            view_signature = tuple(sorted(page_names))
+            if view_signature in seen_views and page_index > 0:
+                _idk_debug_log("Class scan: same horizontal view detected twice; stopping to avoid a scroll loop.")
+                break
+            seen_views.add(view_signature)
+            more_to_right = bool(data.get("more_to_right", False))
+            _idk_debug_log(
+                f"Class scan view {page_index + 1}: confidence={confidence:.2f}; "
+                f"visible_courses={len(page_names)}; more_to_right={more_to_right}."
+            )
+            if not more_to_right:
+                break
+            # Shift the horizontal course carousel only. No class card is clicked.
+            pyautogui.moveTo(int(screen_width * 0.52), int(screen_height * 0.28), duration=0.12)
+            try:
+                pyautogui.hscroll(-5)
+            except Exception:
+                # Shift+wheel is a fallback for systems where horizontal wheel
+                # events are not exposed by the mouse driver.
+                pyautogui.keyDown("shift")
+                pyautogui.scroll(-5)
+                pyautogui.keyUp("shift")
+            time.sleep(0.75)
+        if not found:
+            raise RuntimeError("No readable Acellus course cards were found. Open the Courses page and try again.")
+    except Exception as error:
+        scan_error = str(error)
+        _idk_log_exception("Acellus class scan failed", error)
+    if not closing:
+        root.after(0, _finish_class_scan, found, pages_scanned, scan_error)
+
+
+def _restore_window_after_class_scan():
+    """Bring IDK THING back after the background class scan finishes."""
+    try:
+        if not closing:
+            root.deiconify()
+            root.after(120, lambda: root.lift() if not closing else None)
+            _idk_debug_log("Class scan finished; restored the IDK THING window.")
+    except Exception as error:
+        _idk_debug_log(f"Could not restore IDK THING after class scan: {error}")
+
+
+def _finish_class_scan(found, pages_scanned, scan_error):
+    global _classes_scan_running
+    _classes_scan_running = False
+    classes_refresh_button.configure(state="normal", text="REFRESH CLASSES")
+    if scan_error:
+        classes_status_var.set("Class scan stopped: " + scan_error)
+        status_var.set("Class scan could not finish. See the class panel or Debug CMD log.")
+        _restore_window_after_class_scan()
+        return
+    # Replace the saved list with the latest complete scan so removed courses
+    # do not remain stale. Data is local to this Windows user/profile.
+    _acellus_classes.clear()
+    _acellus_classes.update(found)
+    saved = _save_acellus_classes()
+    _refresh_class_dropdown()
+    classes_status_var.set(
+        f"Found {len(found)} classes across {pages_scanned} horizontal view(s). "
+        + ("Saved on this PC." if saved else "Could not save the list.")
+    )
+    status_var.set(f"Acellus class list updated: {len(found)} classes found.")
+    _idk_debug_log(f"Class scan complete: {len(found)} classes across {pages_scanned} views; saved={saved}.")
+    _restore_window_after_class_scan()
+
+
+def refresh_acellus_classes():
+    global _classes_scan_running
+    if _classes_scan_running:
+        return
+    if client is None:
+        messagebox.showinfo("Connect Gemini", "Connect your Gemini API key in Settings before scanning classes.")
+        return
+    _classes_scan_running = True
+    classes_refresh_button.configure(state="disabled", text="SCANNING...")
+    classes_status_var.set("Scanning visible classes and moving horizontally to find more...")
+    _idk_debug_log("Acellus class scan started by user; minimizing IDK THING so it does not cover Acellus.")
+
+    def _minimize_and_start_scan():
+        try:
+            root.iconify()
+        except Exception as error:
+            _idk_debug_log(f"Could not minimize IDK THING for class scan: {error}")
+        threading.Thread(target=_class_scan_worker, daemon=True).start()
+
+    # Give Tk a moment to minimize before the first Acellus screenshot is taken.
+    root.after(250, _minimize_and_start_scan)
+
+
+_load_saved_acellus_classes()
+
+classes_panel = tk.Frame(settings_content, bg=PANEL, padx=12, pady=9)
+classes_panel.pack(fill="x", padx=12, pady=(0, 8))
+
+tk.Label(
+    classes_panel, text="MY ACELLUS CLASSES working on it", bg=PANEL, fg=WHITE,
+    font=("Segoe UI", 10, "bold")
+).pack(anchor="w")
+
+tk.Label(
+    classes_panel,
+    text="Refresh scans your own Courses page from left to right, including cards farther off-screen. Your class list is saved locally on this PC; it is not shared with other users.",
+    bg=PANEL, fg=MUTED, font=("Segoe UI", 8), wraplength=760, justify="left"
+).pack(anchor="w", pady=(3, 7))
+
+classes_row = tk.Frame(classes_panel, bg=PANEL)
+classes_row.pack(fill="x")
+selected_class_var = tk.StringVar(value="")
+classes_combo = ttk.Combobox(
+    classes_row, textvariable=selected_class_var, state="readonly",
+    font=("Segoe UI", 9)
+)
+classes_combo.pack(side="left", fill="x", expand=True, padx=(0, 7), ipady=4)
+classes_refresh_button = tk.Button(
+    classes_row, text="REFRESH CLASSES", command=refresh_acellus_classes,
+    bg=PURPLE, fg="white", activebackground="#8499ec", activeforeground="white",
+    relief="flat", padx=10, pady=7
+)
+classes_refresh_button.pack(side="right")
+
+classes_count_var = tk.StringVar(value="0 saved classes")
+classes_status_var = tk.StringVar(value="Open Acellus Courses, then select Refresh Classes.")
+tk.Label(classes_panel, textvariable=classes_count_var, bg=PANEL, fg=WHITE,
+         font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(6, 0))
+tk.Label(classes_panel, textvariable=classes_status_var, bg=PANEL, fg=MUTED,
+         font=("Segoe UI", 8), wraplength=760, justify="left").pack(anchor="w", pady=(2, 0))
+_refresh_class_dropdown()
+
+# ==========================================
 # SCAN BUTTON
 # ==========================================
 
@@ -6155,8 +6701,8 @@ def discord_rpc_worker():
             candidate.connect()
             rpc_client = candidate
             candidate.update(
-                details="Studying with IDK THING",
-                state="Helping you get things done",
+                details="Doing Big Brain Thimgs",
+                state="I swear IM NOT DUMB",
                 start=int(time.time()),
                 large_image=DISCORD_LARGE_IMAGE,
                 large_text="IDK THING"
